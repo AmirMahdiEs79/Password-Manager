@@ -17,6 +17,14 @@ const register = async (req, res) => {
     const tokenHash = createHash("sha256").update(rawToken).digest("hex");
 
     //Create a new user
+
+    await prisma.emailVerification.deleteMany({
+      where: {
+        email: email,
+        purpose: "register",
+        consumedAt: null,
+      },
+    });
     const emailVerification = await prisma.emailVerification.create({
       data: {
         email: email,
