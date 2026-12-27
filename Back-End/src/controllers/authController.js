@@ -21,6 +21,7 @@ const register = async (req, res) => {
       data: {
         email: email,
         tokenHash: tokenHash,
+        purpose: "register",
         expiresAt: new Date(Date.now() + 900000), // Set expiration time to 15min from now
       },
     });
