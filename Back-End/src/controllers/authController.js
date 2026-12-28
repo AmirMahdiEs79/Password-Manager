@@ -62,4 +62,38 @@ const register = async (req, res) => {
   }
 };
 
-export default register;
+const completeRegistration = async (req, res) => {
+  try {
+    const { rawToken } = req.body;
+    //Hash raw token from frontend
+    const tokenHash = createHash("sha256").update(rawToken).digest("hex");
+
+    //Find token hashe in database
+    const foundToken = await prisma.emailVerification.findUnique({
+      where: { tokenHash: tokenHash },
+    });
+
+    //Check token expire and consume and purpose
+
+    if (!foundToken) {
+      return res.status(404).json({ message: "Invalid or expired token" });
+    }
+    if (foundToken.purpose !== "register") {
+      return res.status(400).json({ message: "Token is invalid" });
+    }
+    if (foundToken.expiresAt < new Date()) {
+      return res.status(400).json({ message: "Token is invalid" });
+    }
+    if (foundToken.consumedAt !== null) {
+      return res.status(400).json({ message: "Token is invalid" });
+    }
+  } catch (error) {
+    console.error("Registration error:", error);
+
+    return res.status(500).json({
+      message: "Something went wrong. Please try again later.",
+    });
+  }
+};
+
+export { register, completeRegistration };
