@@ -73,22 +73,52 @@ const completeRegistration = async (req, res) => {
       where: { tokenHash: tokenHash },
     });
 
+    const now = new Date();
+    
     //Check token expire and consume and purpose
-
     if (!foundToken) {
       return res.status(404).json({ message: "Invalid or expired token" });
     }
     if (foundToken.purpose !== "register") {
       return res.status(400).json({ message: "Token is invalid" });
     }
-    if (foundToken.expiresAt < new Date()) {
+    if (foundToken.expiresAt < now) {
       return res.status(400).json({ message: "Token is invalid" });
     }
     if (foundToken.consumedAt !== null) {
       return res.status(400).json({ message: "Token is invalid" });
     }
+
+    //Consume token
+    await prisma.$transaction(async (tx) => {
+      const tokenUpdateResult = await tx.emailVerification.updateMany({
+        where: {
+          tokenHash: tokenHash,
+          purpose: "register",
+          expiresAt: {
+            gt: now,
+          },
+          consumedAt: null,
+        },
+        data: {
+          consumedAt: now,
+        },
+      });
+      if (tokenUpdateResult.count === 1) {
+        // Token successfully consumed
+      } else {
+        throw new Error("INVALID_TOKEN");
+      }
+      return tokenUpdateResult;
+    });
   } catch (error) {
     console.error("Registration error:", error);
+
+    if (error.message === "INVALID_TOKEN") {
+      return res.status(400).json({
+        message: "Invalid, expired, or already consumed token.",
+      });
+    }
 
     return res.status(500).json({
       message: "Something went wrong. Please try again later.",
