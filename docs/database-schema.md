@@ -55,19 +55,19 @@ Account deletion is not part of the initial version. Foreign keys use the defaul
 
 Stores account information, authentication data, and the wrapped vault key.
 
-| Column               | Type         | Constraints                          |
-| -------------------- | ------------ | ------------------------------------ |
-| id                   | UUID         | Primary Key                          |
-| email                | VARCHAR      | Unique, Not Null (stored lowercased) |
-| email_verified_at    | TIMESTAMPTZ  | Not Null                             |
-| password_hash        | VARCHAR      | Not Null                             |
-| master_password_hint | VARCHAR(50)  | Nullable                             |
-| kdf_salt             | VARCHAR      | Not Null                             |
-| kdf_params           | JSONB        | Not Null                             |
-| encrypted_user_key   | TEXT         | Not Null                             |
-| crypto_version       | INTEGER      | Not Null                             |
-| created_at           | TIMESTAMPTZ  | Not Null                             |
-| updated_at           | TIMESTAMPTZ  | Not Null                             |
+| Column               | Type        | Constraints                          |
+| -------------------- | ----------- | ------------------------------------ |
+| id                   | UUID        | Primary Key                          |
+| email                | VARCHAR     | Unique, Not Null (stored lowercased) |
+| email_verified_at    | TIMESTAMPTZ | Not Null                             |
+| password_hash        | VARCHAR     | Not Null                             |
+| master_password_hint | VARCHAR(50) | Nullable                             |
+| kdf_salt             | VARCHAR     | Not Null                             |
+| kdf_params           | JSONB       | Not Null                             |
+| encrypted_user_key   | TEXT        | Not Null                             |
+| crypto_version       | INTEGER     | Not Null                             |
+| created_at           | TIMESTAMPTZ | Not Null                             |
+| updated_at           | TIMESTAMPTZ | Not Null                             |
 
 **Notes:**
 
@@ -99,7 +99,8 @@ Stores pending email verification tokens.
 - Raw tokens are never stored. Only a hash is stored.
 - Tokens are single-use and short-lived.
 - `user_id` is set only for `change_email`.
-- Expired and consumed rows can be purged periodically.
+- Successfully consumed rows remain in the table with `consumed_at` set; they are not deleted during registration completion.
+- Expired and consumed rows can be purged periodically after a defined retention period. The cleanup schedule and retention duration are operational policies.
 
 ### 3.3 vaults
 
@@ -145,15 +146,15 @@ Stores encrypted vault items.
 
 Stores registered device information.
 
-| Column            | Type        | Constraints                                  |
-| ----------------- | ----------- | -------------------------------------------- |
-| id                | UUID        | Primary Key                                  |
-| user_id           | UUID        | Foreign Key → users.id                       |
-| device_identifier | UUID        | Not Null                                     |
-| device_name       | VARCHAR     | Nullable                                     |
-| created_at        | TIMESTAMPTZ | Not Null                                     |
-| last_seen_at      | TIMESTAMPTZ | Nullable                                     |
-| revoked_at        | TIMESTAMPTZ | Nullable                                     |
+| Column            | Type        | Constraints            |
+| ----------------- | ----------- | ---------------------- |
+| id                | UUID        | Primary Key            |
+| user_id           | UUID        | Foreign Key → users.id |
+| device_identifier | UUID        | Not Null               |
+| device_name       | VARCHAR     | Nullable               |
+| created_at        | TIMESTAMPTZ | Not Null               |
+| last_seen_at      | TIMESTAMPTZ | Nullable               |
+| revoked_at        | TIMESTAMPTZ | Nullable               |
 
 Unique constraint: `(user_id, device_identifier)`.
 
@@ -266,8 +267,6 @@ Examples:
 
 The system must preserve referential integrity and prevent inconsistent state.
 
-
-
 ### 6.1 Registration Email Verification Token Issuance
 
 Before a user account is created, the registration endpoint issues an email verification token.
@@ -289,6 +288,28 @@ Only the token hash is stored in the database. The raw token is retained tempora
 A successful new issuance supersedes previous unconsumed registration tokens for the same email. Tokens belonging to another email or another purpose are not affected.
 
 Email delivery is performed only after the database transaction commits successfully. The email-sending operation must remain outside the database transaction.
+
+### 6.2 Registration Email Verification Token Consumption
+
+Completing registration consumes the email verification token, creates the user, and creates the user's initial vault. These operations must succeed or fail together.
+
+The registration completion flow is:
+
+1. The client submits the raw verification token together with the account's cryptographic data. The Master Password and plaintext key material must never be sent to or stored by the backend.
+2. The backend hashes the raw token and locates the matching `email_verifications` record.
+3. The backend performs preliminary validation: the record exists, `purpose = 'register'`, `expires_at` is in the future, and `consumed_at` is null.
+4. Inside a single database transaction, the backend conditionally marks the token as consumed. The update must match the token hash, `purpose = 'register'`, an unexpired `expires_at`, and `consumed_at IS NULL`.
+5. The backend must verify that exactly one row was updated. If no row was updated, the token is no longer valid or has already been consumed, and the transaction must abort.
+6. In the same transaction, create the `users` row using the email associated with the verification record, create the user's initial `vault`, and write the registration audit event.
+7. Commit the transaction.
+
+The conditional token update is required even if the token was checked before the transaction. It prevents two concurrent requests from successfully consuming the same single-use token.
+
+If user creation, vault creation, or audit-event creation fails, the transaction must roll back, including the `consumed_at` update. A failed registration attempt therefore does not permanently consume the token.
+
+A successfully consumed verification record is retained. It is not deleted as part of registration completion. The non-null `consumed_at` value preserves the token's consumed state and supports investigation of repeated-use attempts.
+
+Expired and consumed verification records are removed by a periodic cleanup process after a retention period. The retention duration and cleanup schedule are operational settings to be defined; they are not part of the table's column structure. Cleanup must not remove an unexpired, unconsumed token.
 
 ## 7. ORM and Migrations
 
