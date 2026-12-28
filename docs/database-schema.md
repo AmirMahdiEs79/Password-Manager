@@ -6,217 +6,293 @@ Vault uses PostgreSQL as its primary relational database.
 
 The database schema is designed to support:
 
-- User accounts.
+- User accounts and email verification.
+- Account-level key material and KDF metadata.
 - Vault ownership.
 - Encrypted vault items.
 - Device management.
 - Refresh token lifecycle.
 - Security audit records.
 
-The database stores encrypted vault contents rather than plaintext credentials.
+The database stores encrypted vault contents and a server-side hash of authKey. It never stores plaintext credentials or plaintext keys.
 
-## 2. Initial Entity Relationship Diagram
+All timestamp columns use `TIMESTAMPTZ` (timestamp with time zone) and are stored in UTC.
+
+Account deletion is not part of the initial version. Foreign keys use the default `ON DELETE RESTRICT` behavior until deletion rules are designed.
+
+## 2. Entity Relationship Diagram
 
 ```text
++----------------------+
+| email_verifications  |   (matched by email before the user exists;
++----------------------+    user_id is set only for change_email)
+
 +-------------+
 |    users    |
 +-------------+
        |
-       | 1:N
-       |
-       +--------------------+
-       |                    |
-       v                    v
-+-------------+      +----------------+
-|   vaults    |      |    devices     |
-+-------------+      +----------------+
+       +--------------------+--------------------+
+       |                    |                    |
+       | 1:1                | 1:N                | 1:N (optional)
+       v                    v                    v
++-------------+      +----------------+    +------------+
+|   vaults    |      |    devices     |    | audit_logs |
++-------------+      +----------------+    +------------+
        |                    |
        | 1:N                | 1:N
-       |                    |
        v                    v
 +-------------+      +----------------+
 | vault_items |      | refresh_tokens |
 +-------------+      +----------------+
-
-       users
-         |
-         | 1:N
-         v
-    +------------+
-    | audit_logs |
-    +------------+
+                            ^
+                            | N:1
+                          users
 ```
 
 ## 3. Tables
 
 ### 3.1 users
 
-Stores account-related information.
+Stores account information, authentication data, and the wrapped vault key.
 
-| Column        | Type      | Constraints                                                |
-| ------------- | --------- | ---------------------------------------------------------- |
-| id            | UUID      | Primary Key                                                |
-| email         | VARCHAR   | Unique, Not Null                                           |
-| password_hash | VARCHAR   | Not Null, if password-based account authentication is used |
-| created_at    | TIMESTAMP | Not Null                                                   |
-| updated_at    | TIMESTAMP | Not Null                                                   |
-
-**Notes:**
-
-- Email must be unique.
-- Account authentication credentials must never be stored as plaintext.
-- The account authentication password and vault Master Password are separate concepts in this proposed design.
-- The exact authentication and zero-knowledge login protocol remains an architectural decision.
-
-### 3.2 vaults
-
-Stores vault-level information and encryption metadata.
-
-| Column              | Type      | Constraints            |
-| ------------------- | --------- | ---------------------- |
-| id                  | UUID      | Primary Key            |
-| user_id             | UUID      | Foreign Key → users.id |
-| encrypted_vault_key | TEXT      | Not Null               |
-| kdf_salt            | VARCHAR   | Not Null               |
-| kdf_parameters      | JSONB     | Not Null               |
-| crypto_version      | INTEGER   | Not Null               |
-| created_at          | TIMESTAMP | Not Null               |
-| updated_at          | TIMESTAMP | Not Null               |
+| Column               | Type         | Constraints                          |
+| -------------------- | ------------ | ------------------------------------ |
+| id                   | UUID         | Primary Key                          |
+| email                | VARCHAR      | Unique, Not Null (stored lowercased) |
+| email_verified_at    | TIMESTAMPTZ  | Not Null                             |
+| password_hash        | VARCHAR      | Not Null                             |
+| master_password_hint | VARCHAR(50)  | Nullable                             |
+| kdf_salt             | VARCHAR      | Not Null                             |
+| kdf_params           | JSONB        | Not Null                             |
+| encrypted_user_key   | TEXT         | Not Null                             |
+| crypto_version       | INTEGER      | Not Null                             |
+| created_at           | TIMESTAMPTZ  | Not Null                             |
+| updated_at           | TIMESTAMPTZ  | Not Null                             |
 
 **Notes:**
 
-- Each vault belongs to a user.
-- `encrypted_vault_key` stores the wrapped data encryption key.
-- KDF metadata supports future changes to key derivation parameters.
-- The database must not contain the plaintext encryption key.
+- `password_hash` is the server-side Argon2id hash of the `authKey` sent by the client. It is not a hash of the Master Password.
+- `kdf_salt` is generated by the client at registration and returned by the prelogin endpoint.
+- `kdf_params` example: `{"algorithm":"argon2id","memoryKiB":65536,"iterations":3,"parallelism":4}`.
+- `encrypted_user_key` is the userKey wrapped with the KEK (`base64(iv ‖ ciphertext ‖ tag)`).
+- `master_password_hint` is plaintext and is returned only through the email hint flow.
+- A user row is created only after the email has been verified, so `email_verified_at` is always set.
+- The database must never contain the Master Password, masterKey, KEK, authKey, or plaintext userKey.
 
-### 3.3 vault_items
+### 3.2 email_verifications
+
+Stores pending email verification tokens.
+
+| Column      | Type        | Constraints                           |
+| ----------- | ----------- | ------------------------------------- |
+| id          | UUID        | Primary Key                           |
+| email       | VARCHAR     | Not Null                              |
+| purpose     | VARCHAR     | Not Null (`register`, `change_email`) |
+| user_id     | UUID        | Nullable, Foreign Key → users.id      |
+| token_hash  | VARCHAR     | Unique, Not Null                      |
+| expires_at  | TIMESTAMPTZ | Not Null                              |
+| consumed_at | TIMESTAMPTZ | Nullable                              |
+| created_at  | TIMESTAMPTZ | Not Null                              |
+
+**Notes:**
+
+- Raw tokens are never stored. Only a hash is stored.
+- Tokens are single-use and short-lived.
+- `user_id` is set only for `change_email`.
+- Expired and consumed rows can be purged periodically.
+
+### 3.3 vaults
+
+Represents the user's vault container.
+
+| Column     | Type        | Constraints                    |
+| ---------- | ----------- | ------------------------------ |
+| id         | UUID        | Primary Key                    |
+| user_id    | UUID        | Unique, Foreign Key → users.id |
+| created_at | TIMESTAMPTZ | Not Null                       |
+| updated_at | TIMESTAMPTZ | Not Null                       |
+
+**Notes:**
+
+- Each user has exactly one personal vault in the initial version (enforced by the unique constraint).
+- Encryption keys and KDF data live on `users`. A future shared-vault design would need its own key material.
+
+### 3.4 vault_items
 
 Stores encrypted vault items.
 
-| Column            | Type      | Constraints             |
-| ----------------- | --------- | ----------------------- |
-| id                | UUID      | Primary Key             |
-| vault_id          | UUID      | Foreign Key → vaults.id |
-| encrypted_payload | TEXT      | Not Null                |
-| crypto_version    | INTEGER   | Not Null                |
-| created_at        | TIMESTAMP | Not Null                |
-| updated_at        | TIMESTAMP | Not Null                |
+| Column            | Type        | Constraints             |
+| ----------------- | ----------- | ----------------------- |
+| id                | UUID        | Primary Key             |
+| vault_id          | UUID        | Foreign Key → vaults.id |
+| encrypted_payload | TEXT        | Not Null                |
+| crypto_version    | INTEGER     | Not Null                |
+| revision          | INTEGER     | Not Null, default 1     |
+| deleted_at        | TIMESTAMPTZ | Nullable                |
+| created_at        | TIMESTAMPTZ | Not Null                |
+| updated_at        | TIMESTAMPTZ | Not Null                |
 
 **Notes:**
 
 - The entire sensitive item object is encrypted on the client.
-- The backend does not need to know whether an item represents a credential, secure note, or payment card.
+- The backend does not know whether an item is a credential, secure note, or card.
+- `id` is generated by the client as a UUID because it is bound into the encryption AAD. The server validates its format and uniqueness and never uses it to decide ownership.
+- `revision` supports optimistic concurrency. An update with an outdated revision returns 409.
+- `deleted_at` supports a trash state before permanent deletion.
 - `crypto_version` supports future encryption format changes.
 
-### 3.4 devices
+### 3.5 devices
 
 Stores registered device information.
 
-| Column       | Type      | Constraints            |
-| ------------ | --------- | ---------------------- |
-| id           | UUID      | Primary Key            |
-| user_id      | UUID      | Foreign Key → users.id |
-| device_name  | VARCHAR   | Nullable               |
-| created_at   | TIMESTAMP | Not Null               |
-| last_seen_at | TIMESTAMP | Nullable               |
-| revoked_at   | TIMESTAMP | Nullable               |
+| Column            | Type        | Constraints                                  |
+| ----------------- | ----------- | -------------------------------------------- |
+| id                | UUID        | Primary Key                                  |
+| user_id           | UUID        | Foreign Key → users.id                       |
+| device_identifier | UUID        | Not Null                                     |
+| device_name       | VARCHAR     | Nullable                                     |
+| created_at        | TIMESTAMPTZ | Not Null                                     |
+| last_seen_at      | TIMESTAMPTZ | Nullable                                     |
+| revoked_at        | TIMESTAMPTZ | Nullable                                     |
+
+Unique constraint: `(user_id, device_identifier)`.
 
 **Notes:**
 
+- `device_identifier` is a UUID generated once by the client and kept in local storage. It lets the backend recognize the same device across logins.
+- At login the backend finds the device by `(user_id, device_identifier)` and creates it only if missing. Otherwise it updates `last_seen_at` and `device_name`.
 - A user can register multiple devices.
 - Revoked devices must no longer be authorized to use associated sessions.
 - Device metadata should be limited to what the application actually needs.
 
-### 3.5 refresh_tokens
+### 3.6 refresh_tokens
 
 Stores refresh token records and their lifecycle information.
 
-| Column     | Type      | Constraints              |
-| ---------- | --------- | ------------------------ |
-| id         | UUID      | Primary Key              |
-| user_id    | UUID      | Foreign Key → users.id   |
-| device_id  | UUID      | Foreign Key → devices.id |
-| token_hash | VARCHAR   | Not Null                 |
-| family_id  | UUID      | Not Null                 |
-| expires_at | TIMESTAMP | Not Null                 |
-| revoked_at | TIMESTAMP | Nullable                 |
-| created_at | TIMESTAMP | Not Null                 |
+| Column     | Type        | Constraints              |
+| ---------- | ----------- | ------------------------ |
+| id         | UUID        | Primary Key              |
+| user_id    | UUID        | Foreign Key → users.id   |
+| device_id  | UUID        | Foreign Key → devices.id |
+| token_hash | VARCHAR     | Unique, Not Null         |
+| family_id  | UUID        | Not Null                 |
+| expires_at | TIMESTAMPTZ | Not Null                 |
+| used_at    | TIMESTAMPTZ | Nullable                 |
+| revoked_at | TIMESTAMPTZ | Nullable                 |
+| created_at | TIMESTAMPTZ | Not Null                 |
 
 **Notes:**
 
-- Raw refresh tokens must not be stored in the database.
-- Only a secure hash of each refresh token is stored.
-- Token families support refresh token rotation and reuse detection.
+- Raw refresh tokens are never stored. Only a secure hash is stored.
+- On rotation, the old token gets `used_at` and a new token is issued in the same family.
+- Presenting a token that already has `used_at` indicates reuse. The whole family is revoked.
 - Revoked or expired tokens must not be accepted.
 
-### 3.6 audit_logs
+### 3.7 audit_logs
 
 Stores relevant security and account events.
 
-| Column     | Type      | Constraints            |
-| ---------- | --------- | ---------------------- |
-| id         | UUID      | Primary Key            |
-| user_id    | UUID      | Foreign Key → users.id |
-| event_type | VARCHAR   | Not Null               |
-| metadata   | JSONB     | Nullable               |
-| created_at | TIMESTAMP | Not Null               |
+| Column     | Type        | Constraints                      |
+| ---------- | ----------- | -------------------------------- |
+| id         | UUID        | Primary Key                      |
+| user_id    | UUID        | Nullable, Foreign Key → users.id |
+| event_type | VARCHAR     | Not Null                         |
+| metadata   | JSONB       | Nullable                         |
+| created_at | TIMESTAMPTZ | Not Null                         |
+
+Initial event types:
+
+- `register`, `login_success`, `login_failed`, `logout`
+- `refresh_reuse_detected`
+- `master_password_changed`, `email_change_requested`, `email_changed`
+- `kdf_changed`, `vault_exported`
+- `device_revoked`, `all_sessions_revoked`
+- `hint_requested`
 
 **Notes:**
 
-- Audit logs should not contain plaintext passwords, encryption keys, or decrypted vault data.
+- `user_id` is null for events without a known account, such as a failed login for an email that does not exist.
+- Audit logs must not contain plaintext passwords, keys, authKey, hints, or decrypted vault data.
 - Sensitive metadata must be excluded.
 - Access to audit records should be restricted.
 
 ## 4. Relationships
 
-| Relationship             | Type        |
-| ------------------------ | ----------- |
-| users → vaults           | One-to-Many |
-| vaults → vault_items     | One-to-Many |
-| users → devices          | One-to-Many |
-| users → refresh_tokens   | One-to-Many |
-| devices → refresh_tokens | One-to-Many |
-| users → audit_logs       | One-to-Many |
+| Relationship                | Type                            |
+| --------------------------- | ------------------------------- |
+| users → vaults              | One-to-One (initially)          |
+| vaults → vault_items        | One-to-Many                     |
+| users → devices             | One-to-Many                     |
+| users → refresh_tokens      | One-to-Many                     |
+| devices → refresh_tokens    | One-to-Many                     |
+| users → audit_logs          | One-to-Many (optional)          |
+| users → email_verifications | One-to-Many (change_email only) |
 
 ## 5. Constraints and Indexes
 
 Initial database constraints:
 
-- Unique constraint on `users.email`.
+- Unique constraint on `users.email` and `vaults.user_id`.
+- Unique constraint on `(devices.user_id, devices.device_identifier)`.
+- Unique constraint on `email_verifications.token_hash` and `refresh_tokens.token_hash`.
 - Foreign key constraints for all entity relationships.
 - Not-null constraints for required fields.
-- Unique identifiers for all primary keys.
 
 Potential indexes:
 
-| Table          | Index               | Purpose                     |
-| -------------- | ------------------- | --------------------------- |
-| users          | email               | Efficient account lookup    |
-| vaults         | user_id             | Retrieve a user's vaults    |
-| vault_items    | vault_id            | Retrieve vault items        |
-| devices        | user_id             | Retrieve registered devices |
-| refresh_tokens | token_hash          | Find a refresh token        |
-| refresh_tokens | family_id           | Token family management     |
-| audit_logs     | user_id, created_at | Retrieve user activity      |
+| Table               | Index               | Purpose                               |
+| ------------------- | ------------------- | ------------------------------------- |
+| users               | email               | Account lookup for prelogin and login |
+| email_verifications | email, purpose      | Rate limiting and cleanup             |
+| vaults              | user_id             | Retrieve a user's vault               |
+| vault_items         | vault_id            | Retrieve vault items                  |
+| devices             | user_id             | Retrieve registered devices           |
+| refresh_tokens      | token_hash          | Find a refresh token                  |
+| refresh_tokens      | family_id           | Token family management               |
+| audit_logs          | user_id, created_at | Retrieve user activity                |
 
 Additional indexes and constraints will be determined based on actual query patterns.
 
 ## 6. Transactions and Data Integrity
 
-Database transactions should be used when multiple related database operations must succeed or fail together.
+Database transactions must be used when multiple related operations must succeed or fail together.
 
 Examples:
 
-- Creating a vault and its initial metadata.
+- Completing registration: consume the verification token, create the user, and create the vault.
+- Changing the Master Password: replace the password hash, salt, KDF parameters, and encrypted user key, and revoke other sessions.
 - Rotating refresh tokens.
 - Revoking a device and its associated refresh tokens.
 
-The system should preserve referential integrity and prevent inconsistent state.
+The system must preserve referential integrity and prevent inconsistent state.
+
+
+
+### 6.1 Registration Email Verification Token Issuance
+
+Before a user account is created, the registration endpoint issues an email verification token.
+
+The token issuance flow is:
+
+1. Check whether a user with the submitted email already exists.
+2. Generate a cryptographically random `rawToken` and calculate its SHA-256 hash (`tokenHash`).
+3. Start a Prisma interactive transaction.
+4. Delete existing unconsumed `email_verifications` rows matching the same email and `purpose = 'register'`.
+5. Create a new `email_verifications` row containing the email, `token_hash`, `purpose = 'register'`, and an expiration time 15 minutes after issuance.
+6. Commit the transaction.
+7. After a successful commit, send the verification email containing the raw token in the verification link.
+
+The deletion of previous tokens and creation of the new token record must be atomic. If creating the new record fails, the deletion of previous records must be rolled back as well.
+
+Only the token hash is stored in the database. The raw token is retained temporarily by the application for constructing and sending the verification link; it must not be stored in the database or returned in the API response.
+
+A successful new issuance supersedes previous unconsumed registration tokens for the same email. Tokens belonging to another email or another purpose are not affected.
+
+Email delivery is performed only after the database transaction commits successfully. The email-sending operation must remain outside the database transaction.
 
 ## 7. ORM and Migrations
 
-Prisma will be used as the ORM.
+Prisma is used as the ORM.
 
 Responsibilities include:
 
@@ -226,17 +302,17 @@ Responsibilities include:
 - Performing database queries.
 - Maintaining schema changes over time.
 
-The Prisma schema will be maintained separately in the project source code.
+The Prisma schema is maintained separately in the project source code.
 
 ## 8. Important Design Considerations
 
 - Domain entities do not necessarily map one-to-one to database tables.
-- Credential, SecureNote, and Card are initially represented as encrypted payloads inside `vault_items`.
+- Credential, SecureNote, and Card are represented as encrypted payloads inside `vault_items`.
 - The backend must not rely on client-provided ownership information.
 - Every protected database operation must be scoped to the authenticated user's authorized resources.
 - Encryption metadata must support future cryptographic version changes.
-- Account authentication and vault unlocking require a carefully defined security design.
+- Key material stored in `users` must remain wrapped and must never be logged.
 
 ## 9. Current Status
 
-This is a proposed initial database schema. Column types, constraints, indexes, relationships, and encryption metadata may change during implementation and security review.
+This is a proposed database schema. Column types, constraints, indexes, relationships, and encryption metadata may change during implementation and security review. Account deletion and its delete rules are deferred to a later version.
