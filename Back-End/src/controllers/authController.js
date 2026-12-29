@@ -2,7 +2,7 @@ import { prisma } from "../config/db.js";
 import { randomBytes, createHash } from "node:crypto";
 import sendMail from "../services/emailService.js";
 
-const register = async (req, res) => {
+const initiateRegistration = async (req, res) => {
   try {
     const { email } = req.body;
 
@@ -126,4 +126,4 @@ const completeRegistration = async (req, res) => {
   }
 };
 
-export { register, completeRegistration };
+export { initiateRegistration, completeRegistration };

@@ -1,13 +1,13 @@
 import express from "express";
 import {
-  register,
+  initiateRegistration,
   completeRegistration,
 } from "../controllers/authController.js";
 import registerLimit from "../middleware/registerLimiter.js";
 
 const router = express.Router();
 
-router.post("/register", registerLimit, register);
+router.post("/register", registerLimit, initiateRegistration);
 
 router.post("/complete-registration", completeRegistration);
 
