@@ -1,10 +1,12 @@
 import { prisma } from "../config/db.js";
 import { randomBytes, createHash } from "node:crypto";
 import sendMail from "../services/emailService.js";
+import * as argon2 from "argon2";
 
 const initiateRegistration = async (req, res) => {
   try {
-    const { email } = req.body;
+    const { email: rawEmail } = req.body;
+    const email = rawEmail.trim().toLowerCase();
 
     // Check if user already exists
     const userExists = await prisma.user.findUnique({
@@ -17,8 +19,6 @@ const initiateRegistration = async (req, res) => {
       // Generate a random token and hash it
       const rawToken = randomBytes(32).toString("base64url");
       const tokenHash = createHash("sha256").update(rawToken).digest("hex");
-
-      // Create a new user //
 
       // Begin transaction
       await prisma.$transaction(async (tx) => {
@@ -74,7 +74,7 @@ const completeRegistration = async (req, res) => {
     });
 
     const now = new Date();
-    
+
     //Check token expire and consume and purpose
     if (!foundToken) {
       return res.status(404).json({ message: "Invalid or expired token" });
@@ -89,8 +89,19 @@ const completeRegistration = async (req, res) => {
       return res.status(400).json({ message: "Token is invalid" });
     }
 
-    //Consume token
+    // Hash authKey from front-end with Argon2id
+    const { authKey } = req.body;
+    const passwordHash = await argon2.hash(authKey, {
+      type: argon2.argon2id,
+      memoryCost: 65536,
+      timeCost: 3,
+      parallelism: 4,
+      hashLength: 32,
+    });
+
+    //Atomically consume token, create user, and initialize vault
     await prisma.$transaction(async (tx) => {
+      //Consume token
       const tokenUpdateResult = await tx.emailVerification.updateMany({
         where: {
           tokenHash: tokenHash,
@@ -109,8 +120,43 @@ const completeRegistration = async (req, res) => {
       } else {
         throw new Error("INVALID_TOKEN");
       }
-      return tokenUpdateResult;
+
+      // Create user
+      const user = await tx.user.create({
+        data: {
+          email: foundToken.email,
+          emailVerifiedAt: now,
+          passwordHash: passwordHash,
+          masterPasswordHint: req.body.masterPasswordHint,
+          kdfSalt: req.body.kdfSalt,
+          kdfParams: req.body.kdfParams,
+          encryptedUserKey: req.body.encryptedUserKey,
+          cryptoVersion: req.body.cryptoVersion,
+        },
+      });
+
+      // Create Vault
+      await tx.vault.create({
+        data: {
+          userId: user.id,
+        },
+      });
+
+      // Add audit log
+      await tx.AuditLog.create({
+        data: {
+          userId: user.id,
+          eventType: "register",
+          metaData: {
+            method: "email_verification",
+            vaultCreated: true,
+          },
+        },
+      });
     });
+    return res
+      .status(201)
+      .json({ message: "User and vault created successfully!" });
   } catch (error) {
     console.error("Registration error:", error);
 
