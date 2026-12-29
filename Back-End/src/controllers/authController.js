@@ -5,8 +5,7 @@ import * as argon2 from "argon2";
 
 const initiateRegistration = async (req, res) => {
   try {
-    const { email: rawEmail } = req.body;
-    const email = rawEmail.trim().toLowerCase();
+    const { email } = req.body;
 
     // Check if user already exists
     const userExists = await prisma.user.findUnique({
