@@ -23,25 +23,46 @@ const initiateRegistration = async (req, res) => {
       const tokenHash = createHash("sha256").update(rawToken).digest("hex");
 
       // Begin transaction
-      await prisma.$transaction(async (tx) => {
-        // Remove previous token if exists
-        await tx.emailVerification.deleteMany({
-          where: {
-            email: email,
-            purpose: "register",
-            consumedAt: null,
-          },
+      const isEmailRegistered = await prisma.$transaction(async (tx) => {
+        //Add Advisory Locks Transaction-Level
+        await tx.$executeRaw` SELECT pg_advisory_xact_lock(hashtextextended(${email}, 0))`;
+
+        // Check if user already exists
+        const userExists = await tx.user.findUnique({
+          where: { email: email },
         });
 
-        await tx.emailVerification.create({
-          data: {
-            email: email,
-            tokenHash: tokenHash,
-            purpose: "register",
-            expiresAt: new Date(Date.now() + 900000),
-          },
-        });
+        if (userExists) {
+          return true;
+        } else {
+          // Remove previous token if exists
+          await tx.emailVerification.deleteMany({
+            where: {
+              email: email,
+              purpose: "register",
+              consumedAt: null,
+            },
+          });
+
+          // Create new Emailverfication record
+          await tx.emailVerification.create({
+            data: {
+              email: email,
+              tokenHash: tokenHash,
+              purpose: "register",
+              expiresAt: new Date(Date.now() + 900000),
+            },
+          });
+        }
+        return false;
       });
+
+      if (isEmailRegistered) {
+        return res.status(400).json({
+          message:
+            "If an account with this email exists, you will receive further instructions if applicable.",
+        });
+      }
 
       // Send verification email after transaction commit
       await sendMail({
