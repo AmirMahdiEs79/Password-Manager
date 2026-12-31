@@ -13,7 +13,10 @@ const initiateRegistration = async (req, res) => {
     });
 
     if (userExists) {
-      return res.status(400);
+      return res.status(400).json({
+        message:
+          "If an account with this email exists, you will receive further instructions if applicable.",
+      });
     } else {
       // Generate a random token and hash it
       const rawToken = randomBytes(32).toString("base64url");
@@ -76,16 +79,16 @@ const completeRegistration = async (req, res) => {
 
     //Check token expire and consume and purpose
     if (!foundToken) {
-      return res.status(404).json({ message: "Invalid or expired token" });
+      return res.status(400).json({ message: "Invalid or expired token" });
     }
     if (foundToken.purpose !== "register") {
-      return res.status(400).json({ message: "Token is invalid" });
+      return res.status(400).json({ message: "Invalid or expired token" });
     }
     if (foundToken.expiresAt < now) {
-      return res.status(400).json({ message: "Token is invalid" });
+      return res.status(400).json({ message: "Invalid or expired token" });
     }
     if (foundToken.consumedAt !== null) {
-      return res.status(400).json({ message: "Token is invalid" });
+      return res.status(400).json({ message: "Invalid or expired token" });
     }
 
     // Hash authKey from front-end with Argon2id
